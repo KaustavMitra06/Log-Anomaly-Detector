@@ -49,6 +49,8 @@ interface AggregatedData {
   uniqueEndpoints: number
   avgBytes: number
   anomaly: number
+  mlAnomaly: boolean
+  ruleAnomaly: boolean
 }
 
 interface Alert {
@@ -61,6 +63,8 @@ interface Alert {
   severity: "high" | "medium" | "low"
   severityScore: number
   reasons: string[]
+  mlAnomaly: boolean
+  ruleAnomaly: boolean
 }
 
 // Constants
@@ -68,11 +72,59 @@ const WINDOW_MINUTES = 10
 const WARMUP_MINUTES = 2
 const MIN_TRAIN_GROUPS = 5
 const HISTORY_LIMIT = 15
+const RULES = {
+  highRequests: 60,
+  errorRate: 0.5,
+  focusedEndpoints: 2,
+  minRequestsForFocus: 25,
+  smallBytes: 120,
+  minRequestsForBytes: 20,
+}
+
+type RuleHit = { id: string; reason: string; severity: number }
+
+function evaluateRules(row: AggregatedData): RuleHit[] {
+  const hits: RuleHit[] = []
+
+  if (row.requests >= RULES.highRequests) {
+    hits.push({
+      id: "high-requests",
+      reason: `High request volume (${row.requests} req/min)`,
+      severity: 2,
+    })
+  }
+
+  if (row.errorRate >= RULES.errorRate && row.requests >= RULES.minRequestsForBytes) {
+    hits.push({
+      id: "error-rate",
+      reason: `Elevated error rate (${(row.errorRate * 100).toFixed(1)}%)`,
+      severity: 2,
+    })
+  }
+
+  if (row.uniqueEndpoints <= RULES.focusedEndpoints && row.requests >= RULES.minRequestsForFocus) {
+    hits.push({
+      id: "endpoint-focus",
+      reason: `Focused endpoint targeting (${row.uniqueEndpoints} endpoints)`,
+      severity: 2,
+    })
+  }
+
+  if (row.avgBytes <= RULES.smallBytes && row.requests >= RULES.minRequestsForBytes) {
+    hits.push({
+      id: "small-bytes",
+      reason: `Unusually small payloads (${row.avgBytes.toFixed(0)} bytes)`,
+      severity: 1,
+    })
+  }
+
+  return hits
+}
 
 // Statistical anomaly detection (Z-score based)
 function detectAnomalies(data: AggregatedData[]): AggregatedData[] {
   if (data.length < MIN_TRAIN_GROUPS) {
-    return data.map((d) => ({ ...d, anomaly: 1 }))
+    return data.map((d) => ({ ...d, mlAnomaly: false }))
   }
 
   // Calculate means and standard deviations
@@ -101,7 +153,7 @@ function detectAnomalies(data: AggregatedData[]): AggregatedData[] {
     // Small payloads (potential probe)
     if (d.avgBytes < stats.avgBytes.mean - 1.5 * stats.avgBytes.std) score += 1
 
-    return { ...d, anomaly: score >= 3 ? -1 : 1 }
+    return { ...d, mlAnomaly: score >= 3 }
   })
 }
 
@@ -198,6 +250,8 @@ export function AnomalyDashboard() {
         uniqueEndpoints,
         avgBytes: logs.reduce((a, b) => a + b.bytes, 0) / logs.length,
         anomaly: 1,
+        mlAnomaly: false,
+        ruleAnomaly: false,
       }
     })
 
@@ -209,73 +263,103 @@ export function AnomalyDashboard() {
     setIsWarmupReady(warmupReady)
 
     // Run anomaly detection
-    const detected = warmupReady ? detectAnomalies(aggregated) : aggregated
-    setAggregatedData(detected)
+    const withMl = warmupReady
+      ? detectAnomalies(aggregated)
+      : aggregated.map((row) => ({ ...row, mlAnomaly: false }))
+    const withRules = withMl.map((row) => {
+      const ruleHits = evaluateRules(row)
+      return {
+        ...row,
+        ruleAnomaly: ruleHits.length > 0,
+      }
+    })
+    const combined = withRules.map((row) => ({
+      ...row,
+      anomaly: row.mlAnomaly || row.ruleAnomaly ? -1 : 1,
+    }))
+    setAggregatedData(combined)
 
     // Process alerts
-    if (warmupReady) {
-      const anomalies = detected.filter((d) => d.anomaly === -1)
-      const baseline = detected.filter((d) => d.anomaly !== -1)
-      const baselineOrAll = baseline.length > 0 ? baseline : detected
+    const anomalies = combined.filter((d) => d.anomaly === -1)
+    const baseline = combined.filter((d) => d.anomaly !== -1)
+    const baselineOrAll = baseline.length > 0 ? baseline : combined
 
-      const requestsAvg = baselineOrAll.reduce((a, b) => a + b.requests, 0) / baselineOrAll.length
-      const errorAvg = baselineOrAll.reduce((a, b) => a + b.errorRate, 0) / baselineOrAll.length
-      const endpointsAvg = baselineOrAll.reduce((a, b) => a + b.uniqueEndpoints, 0) / baselineOrAll.length
-      const bytesAvg = baselineOrAll.reduce((a, b) => a + b.avgBytes, 0) / baselineOrAll.length
+    const requestsAvg = baselineOrAll.reduce((a, b) => a + b.requests, 0) / baselineOrAll.length
+    const errorAvg = baselineOrAll.reduce((a, b) => a + b.errorRate, 0) / baselineOrAll.length
+    const endpointsAvg = baselineOrAll.reduce((a, b) => a + b.uniqueEndpoints, 0) / baselineOrAll.length
+    const bytesAvg = baselineOrAll.reduce((a, b) => a + b.avgBytes, 0) / baselineOrAll.length
 
-      const newAlerts: Alert[] = anomalies
-        .map((row) => {
-          const reasons: string[] = []
-          let severityScore = 0
+    const newAlerts: Alert[] = anomalies
+      .map((row) => {
+        const reasons: string[] = []
+        let severityScore = 0
+        const ruleHits = evaluateRules(row)
+        if (ruleHits.length > 0) {
+          ruleHits.forEach((hit) => {
+            reasons.push(`Rule: ${hit.reason}`)
+            severityScore += hit.severity
+          })
+        }
 
-          if (row.requests > requestsAvg * 3) {
-            reasons.push(`Excessive requests (${row.requests} vs avg ${requestsAvg.toFixed(1)})`)
-            severityScore += 2
-          } else if (row.requests > requestsAvg * 2) {
-            reasons.push(`Elevated requests (${row.requests} vs avg ${requestsAvg.toFixed(1)})`)
-            severityScore += 1
-          }
+        if (row.requests > requestsAvg * 3) {
+          reasons.push(`Excessive requests (${row.requests} vs avg ${requestsAvg.toFixed(1)})`)
+          severityScore += 2
+        } else if (row.requests > requestsAvg * 2) {
+          reasons.push(`Elevated requests (${row.requests} vs avg ${requestsAvg.toFixed(1)})`)
+          severityScore += 1
+        }
 
-          if (row.errorRate > errorAvg * 4 && row.errorRate > 0.5) {
-            reasons.push(
-              `Severe error rate (${(row.errorRate * 100).toFixed(1)}% vs avg ${(errorAvg * 100).toFixed(1)}%)`,
-            )
-            severityScore += 2
-          } else if (row.errorRate > errorAvg * 3 && row.errorRate > 0.3) {
-            reasons.push(
-              `High error rate (${(row.errorRate * 100).toFixed(1)}% vs avg ${(errorAvg * 100).toFixed(1)}%)`,
-            )
-            severityScore += 1
-          }
+        if (row.errorRate > errorAvg * 4 && row.errorRate > 0.5) {
+          reasons.push(
+            `Severe error rate (${(row.errorRate * 100).toFixed(1)}% vs avg ${(errorAvg * 100).toFixed(1)}%)`,
+          )
+          severityScore += 2
+        } else if (row.errorRate > errorAvg * 3 && row.errorRate > 0.3) {
+          reasons.push(
+            `High error rate (${(row.errorRate * 100).toFixed(1)}% vs avg ${(errorAvg * 100).toFixed(1)}%)`,
+          )
+          severityScore += 1
+        }
 
-          if (row.uniqueEndpoints < endpointsAvg * 0.3 && row.requests > requestsAvg) {
-            reasons.push(`Narrow endpoint targeting (${row.uniqueEndpoints} unique vs avg ${endpointsAvg.toFixed(1)})`)
-            severityScore += 2
-          } else if (row.uniqueEndpoints < endpointsAvg * 0.5 && row.requests > requestsAvg) {
-            reasons.push(`Focused endpoint targeting (${row.uniqueEndpoints} unique vs avg ${endpointsAvg.toFixed(1)})`)
-            severityScore += 1
-          }
+        if (row.uniqueEndpoints < endpointsAvg * 0.3 && row.requests > requestsAvg) {
+          reasons.push(`Narrow endpoint targeting (${row.uniqueEndpoints} unique vs avg ${endpointsAvg.toFixed(1)})`)
+          severityScore += 2
+        } else if (row.uniqueEndpoints < endpointsAvg * 0.5 && row.requests > requestsAvg) {
+          reasons.push(`Focused endpoint targeting (${row.uniqueEndpoints} unique vs avg ${endpointsAvg.toFixed(1)})`)
+          severityScore += 1
+        }
 
-          if (row.avgBytes < bytesAvg * 0.2) {
-            reasons.push(`Unusually small payloads (${row.avgBytes.toFixed(0)} bytes vs avg ${bytesAvg.toFixed(0)})`)
-            severityScore += 2
-          } else if (row.avgBytes < bytesAvg * 0.3) {
-            reasons.push(`Smaller payloads (${row.avgBytes.toFixed(0)} bytes vs avg ${bytesAvg.toFixed(0)})`)
-            severityScore += 1
-          }
+        if (row.avgBytes < bytesAvg * 0.2) {
+          reasons.push(`Unusually small payloads (${row.avgBytes.toFixed(0)} bytes vs avg ${bytesAvg.toFixed(0)})`)
+          severityScore += 2
+        } else if (row.avgBytes < bytesAvg * 0.3) {
+          reasons.push(`Smaller payloads (${row.avgBytes.toFixed(0)} bytes vs avg ${bytesAvg.toFixed(0)})`)
+          severityScore += 1
+        }
 
-          const severity: "high" | "medium" | "low" =
-            severityScore >= 4 ? "high" : severityScore >= 2 ? "medium" : "low"
+        if (row.mlAnomaly && reasons.length === 0) {
+          reasons.push("ML: behavior deviates from baseline")
+          severityScore += 1
+        }
 
-          return { ...row, severity, severityScore, reasons }
-        })
-        .sort((a, b) => {
-          const severityRank = { high: 0, medium: 1, low: 2 }
-          return severityRank[a.severity] - severityRank[b.severity] || b.requests - a.requests
-        })
+        const severity: "high" | "medium" | "low" =
+          severityScore >= 4 ? "high" : severityScore >= 2 ? "medium" : "low"
 
-      setAlerts(newAlerts)
-    }
+        return {
+          ...row,
+          severity,
+          severityScore,
+          reasons,
+          mlAnomaly: row.mlAnomaly,
+          ruleAnomaly: row.ruleAnomaly,
+        }
+      })
+      .sort((a, b) => {
+        const severityRank = { high: 0, medium: 1, low: 2 }
+        return severityRank[a.severity] - severityRank[b.severity] || b.requests - a.requests
+      })
+
+    setAlerts(newAlerts)
   }, [buffer])
 
   const totalLogs = buffer.length
@@ -392,24 +476,31 @@ export function AnomalyDashboard() {
               </CardHeader>
               <CardContent>
                 <ScrollArea className="h-[400px] pr-4">
-                  {!isWarmupReady ? (
-                    <div className="flex h-32 items-center justify-center rounded-lg border border-dashed border-border">
-                      <div className="text-center">
-                        <TrendingUp className="mx-auto mb-2 h-8 w-8 text-muted-foreground" />
-                        <p className="text-sm font-medium">Building Baseline</p>
-                        <p className="text-xs text-muted-foreground">
-                          {warmupProgress.toFixed(0)}% of {WARMUP_MINUTES} minutes warmup
-                        </p>
-                      </div>
+                  {!isWarmupReady && (
+                    <div className="mb-3 rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                      Baseline warm-up in progress. ML scoring is limited; rule-based alerts are still active.
                     </div>
-                  ) : alerts.length === 0 ? (
-                    <div className="flex h-32 items-center justify-center rounded-lg border border-dashed border-success/30 bg-success/5">
-                      <div className="text-center">
-                        <CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-success" />
-                        <p className="text-sm font-medium text-success">No Anomalies Detected</p>
-                        <p className="text-xs text-muted-foreground">All traffic appears normal</p>
+                  )}
+                  {alerts.length === 0 ? (
+                    !isWarmupReady ? (
+                      <div className="flex h-32 items-center justify-center rounded-lg border border-dashed border-border">
+                        <div className="text-center">
+                          <TrendingUp className="mx-auto mb-2 h-8 w-8 text-muted-foreground" />
+                          <p className="text-sm font-medium">Building Baseline</p>
+                          <p className="text-xs text-muted-foreground">
+                            {warmupProgress.toFixed(0)}% of {WARMUP_MINUTES} minutes warmup
+                          </p>
+                        </div>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="flex h-32 items-center justify-center rounded-lg border border-dashed border-success/30 bg-success/5">
+                        <div className="text-center">
+                          <CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-success" />
+                          <p className="text-sm font-medium text-success">No Anomalies Detected</p>
+                          <p className="text-xs text-muted-foreground">All traffic appears normal</p>
+                        </div>
+                      </div>
+                    )
                   ) : (
                     <div className="space-y-3">
                       {alerts.map((alert, i) => (

@@ -11,6 +11,8 @@ interface Alert {
   severity: "high" | "medium" | "low"
   severityScore: number
   reasons: string[]
+  mlAnomaly: boolean
+  ruleAnomaly: boolean
 }
 
 interface AlertCardProps {
@@ -51,6 +53,16 @@ export function AlertCard({ alert }: AlertCardProps) {
         <div className="flex items-center gap-2">
           <Icon className={`h-4 w-4 ${config.iconColor}`} />
           <Badge className={config.badge}>{alert.severity.toUpperCase()}</Badge>
+          {alert.ruleAnomaly && (
+            <Badge variant="secondary" className="bg-primary/10 text-primary">
+              RULE
+            </Badge>
+          )}
+          {alert.mlAnomaly && (
+            <Badge variant="secondary" className="bg-secondary text-secondary-foreground">
+              ML
+            </Badge>
+          )}
         </div>
         <div className="flex items-center gap-1 text-xs text-muted-foreground">
           <Clock className="h-3 w-3" />
